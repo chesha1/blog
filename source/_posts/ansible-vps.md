@@ -1,44 +1,46 @@
 ---
 title: 用 Ansible 管理 VPS：告别手动配置服务器
 date: 2026-02-12 00:00
-excerpt: 用 Ansible 把 VPS 的系统初始化和 Docker 服务部署全部自动化，一条命令从裸机到所有服务就绪
+excerpt: 用 Ansible 自动完成 VPS 的系统初始化和 Docker 服务部署，换机器时一条命令就能把整套环境拉起来
 tags:
   - Ansible
   - Docker
   - VPS
 ---
 
-# 用 Ansible 管理 VPS：告别手动配置服务器
+前段时间手头的 Cloudcone VPS 突然崩了，上面跑着好几个服务，没办法只能重买一台，再从头把环境和服务一点点搭回来：更新系统、装 Docker、配 fail2ban、起各种容器……一通折腾下来，繁琐不说，还很容易漏掉细节。
 
-前段时间我的 Cloudcone VPS 突然崩了，上面跑着好几个服务，结果只能重新买一台，然后手动一步步把环境和服务全部重新搭建。升级系统、装 Docker、配 fail2ban、拉各种容器……整个过程既繁琐又容易遗漏。这次经历让我意识到，如果服务器随时可能挂掉，那我需要一种能快速重建整个环境的方式——最好是一条命令就能搞定。
+既然服务器随时可能挂掉，干脆想办法把环境重建做成自动化的——最好换台新机器，跑一条命令就能把所有服务拉起来。
 
-于是我用 Ansible 把 VPS 的配置和服务部署全部自动化了。这篇文章记录一下整个方案，项目结构很简单，但足够覆盖个人服务器的日常需求。
+最后我用 Ansible 把 VPS 的初始化和服务部署串了起来。整套配置的结构很简单，但应付个人服务器的日常需求已经足够了，这里顺手记录一下。
 
-## 技术选型
+# 技术选型
 
-- **Ansible**：配置管理工具，通过 SSH 连接远程机器执行任务，不需要在目标机器上装 agent
-- **uv**：Python 包管理器。Ansible 本身是 Python 写的，我不想用 `brew install ansible` 或 `pip install ansible` 污染本机的软件环境，所以用 uv 创建项目级的虚拟环境来管理依赖
-- **Docker Compose**：所有应用服务都容器化部署
+整套方案用到的工具不多：
 
-配置管理工具我在 Ansible 和 Salt 之间纠结了一下，之前看到 Cloudflare 的博客提到他们用的是 Salt。不过 Salt 需要在目标机器上装 minion agent，架构更重一些，适合管理大规模集群。我只有一台 VPS，Ansible 通过 SSH 直接连接就够了，agentless 的方式更轻量，也不用维护额外的组件。
+- **Ansible**：负责远程配置管理，直接走 SSH 连上机器执行任务
+- **uv**：管理本地的 Python 环境。Ansible 本身是 Python 写的，我不想用 `brew install ansible` 或 `pip install ansible` 弄乱本机环境，所以用 `uv` 建了个项目级虚拟环境来装依赖
+- **Docker Compose**：VPS 上的应用服务统一用容器部署
 
-## 项目结构
+定下 Ansible 之前，我还在它和 Salt 之间纠结了一下——之前看 Cloudflare 的博客，印象里他们用的就是 Salt。不过 Salt 得在目标机器上装 minion agent，架构偏重，更适合管大规模集群。我手头就一台 VPS，Ansible 这种无 agent、直接连 SSH 就干活的方式明显轻巧得多，也不用多维护一个常驻组件。
 
-```
+# 项目结构
+
+```text
 my-servers/
-├── ansible.cfg          # Ansible 配置（SSH 连接复用、pipeline 等）
+├── ansible.cfg          # Ansible 配置（SSH 连接复用、pipelining 等）
 ├── inventory.yml        # 主机清单
-├── setup.yml            # 主 playbook：初始化 + 部署所有服务
+├── setup.yml            # 主 playbook：系统初始化 + 服务部署
 ├── xxx.yml              # 各服务的 Docker Compose 文件
 ├── pyproject.toml       # Python 项目配置（声明 ansible 依赖）
 └── uv.lock              # 依赖锁定文件
 ```
 
-结构很扁平：根目录放各个服务的 Docker Compose 文件，`setup.yml` 是唯一的 playbook，负责初始化系统和部署所有服务。
+目录结构很扁平：各个服务的 Docker Compose 文件直接放在根目录，唯一的 playbook `setup.yml` 负责从头跑完系统初始化和服务部署。
 
-## 环境搭建
+# 环境搭建
 
-用 `uv` 管理 Python 环境和 Ansible 依赖：
+本地用 `uv` 管理 Python 环境，在 `pyproject.toml` 里声明 Ansible 依赖：
 
 ```toml
 # pyproject.toml
@@ -51,19 +53,21 @@ dependencies = [
 ]
 ```
 
+装好依赖之后，所有 Ansible 命令都通过 `uv run` 执行：
+
 ```bash
 # 安装依赖
 uv sync
 
-# 之后所有 ansible 命令都通过 uv run 执行
+# 运行 playbook
 uv run ansible-playbook setup.yml
 ```
 
-这样做的好处是不污染全局 Python 环境，换台电脑 clone 下来 `uv sync` 就能用。
+以后换台电脑，把仓库 clone 下来跑一次 `uv sync` 就能接着用，不用再重新折腾本机环境。
 
-## 主机配置
+# 主机配置
 
-`inventory.yml` 定义了要管理的机器：
+要管理的机器定义在 `inventory.yml` 里：
 
 ```yaml
 all:
@@ -75,21 +79,16 @@ all:
       ansible_ssh_private_key_file: ~/.ssh/cloudcone
 ```
 
-用 SSH 密钥认证连接 VPS。如果还没有密钥对，先在本机生成：
+连接 VPS 走的是 SSH 密钥认证。如果本地还没有密钥对，先生成一份，再把公钥传到机器上：
 
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/cloudcone -C "cloudcone"
-```
-
-然后把公钥传到 VPS 上：
-
-```bash
 ssh-copy-id -i ~/.ssh/cloudcone.pub root@72.18.xx.xx
 ```
 
-之后就可以免密登录了。如果以后加机器，在 `inventory.yml` 里加一组 host 就行。
+配好之后就能免密登录了。以后要是再加机器，往 `inventory.yml` 的 `hosts` 下面添一组配置就行。
 
-`ansible.cfg` 做了一些 SSH 优化：
+另外，`ansible.cfg` 里顺手开了两项 SSH 优化：
 
 ```ini
 [ssh_connection]
@@ -99,21 +98,21 @@ ssh_args = -o ControlMaster=auto -o ControlPersist=60s
 pipelining = true
 ```
 
-这两个配置能显著加快 playbook 的执行速度，尤其是 task 数量多的时候。
+Ansible 默认每跑一个 task 都要重新握手、传模块，task 一多就会显得很拖沓；把连接复用和 `pipelining` 打开之后，playbook 跑起来会快不少。
 
-## Playbook 详解
+# Playbook 拆解
 
-`setup.yml` 是整个项目的核心，分为两大部分：系统初始化和服务部署。
+`setup.yml` 里主要干两件事：先把裸机环境收拾妥当，再把各个容器服务拉起来。
 
-### 系统初始化
+## 系统初始化
 
-前置条件是目标服务器需要先手动升级到 Debian 13（Trixie）。Cloudcone 的面板目前没有提供 Debian 13 的系统镜像，所以我用了 [reinstall](https://github.com/bin456789/reinstall) 这个脚本来重装系统，它支持在任意 Linux 发行版上一键重装到指定版本的 Debian，非常方便。
+跑 playbook 之前有个前置步骤：先把目标机器重装成 Debian 13（Trixie）。Cloudcone 的后台面板目前还没有提供 Debian 13 镜像，我是直接用 [reinstall](https://github.com/bin456789/reinstall) 脚本重装的，它支持在任意 Linux 发行版上一键重装到指定版本的 Debian，挺省事的。
 
-系统准备好之后，playbook 会自动完成：
+系统就绪后，剩下的初始化步骤就交给 playbook 自动完成了：
 
 **1. 安装 Python3**
 
-Ansible 依赖目标机器上的 Python，但一些极简系统镜像可能没有预装。所以用 `raw` 模块先装上：
+Ansible 的常规模块都依赖目标机器上的 Python，但有些精简版系统镜像默认没装，所以在 `pre_tasks` 里先用 `raw` 模块把 `python3` 补上：
 
 ```yaml
 pre_tasks:
@@ -122,7 +121,7 @@ pre_tasks:
     changed_when: false
 ```
 
-`raw` 模块不依赖 Python，直接在远程 shell 执行命令，专门用来解决这种鸡生蛋的问题。
+`raw` 模块不依赖远端 Python，直接通过 SSH 在远程 shell 里执行命令，刚好用来解决这个“鸡生蛋”的问题。
 
 **2. 系统更新 + 基础软件包**
 
@@ -162,11 +161,11 @@ pre_tasks:
   notify: 重启 fail2ban
 ```
 
-3 次失败就封禁 1 小时，算是最基本的安全措施。
+10 分钟内失败 3 次就封禁 1 小时，算是公网机器最基础的一道防护。
 
 **4. 安装 Docker**
 
-遵循 Docker 官方文档的安装方式，Debian 13 已经废弃了 `apt_key`，所以直接把 GPG 密钥下载到 keyrings 目录：
+按 Docker 官方文档的方式配置软件源。Debian 13 已经没法再用旧的 `apt_key` 模块了，这里直接把 GPG 公钥下载到 `/etc/apt/keyrings/` 目录：
 
 ```yaml
 - name: 添加 Docker 官方 GPG 密钥
@@ -185,11 +184,11 @@ pre_tasks:
     filename: docker
 ```
 
-用 `ansible_facts['distribution_release']` 自动获取发行版代号，不用硬编码。
+软件源里用 `ansible_facts['distribution_release']` 自动读取系统代号，省得手动写死 `trixie`。
 
-### 服务部署
+## 服务部署
 
-每个服务的部署都遵循同样的三步模式：
+各个服务的部署步骤完全一致，都是建目录、传 Compose 文件、拉起容器这三步：
 
 ```yaml
 # 1. 创建部署目录
@@ -214,9 +213,11 @@ pre_tasks:
     pull: always
 ```
 
-`pull: always` 确保每次执行都会拉取最新镜像。`community.docker.docker_compose_v2` 是 Ansible 的 Docker Compose 模块，比直接 `shell: docker compose up -d` 更好，因为它是幂等的——多次执行不会产生副作用。
+这里加了 `pull: always`，每次执行都会顺手拉取最新镜像；启动容器则用了 Ansible 的 `community.docker.docker_compose_v2` 模块，比直接调 `shell: docker compose up -d` 更稳妥，模块本身做好了幂等处理，反复执行也不会有副作用。
 
-### 目前部署的服务
+以后要加新服务也是同一个套路：在项目根目录放好 `<service>.yml`，再往 `setup.yml` 里照抄这三步、改个名字就行。
+
+## 目前部署的服务
 
 | 服务 | 用途 | 端口 |
 |---|---|---|
@@ -224,55 +225,44 @@ pre_tasks:
 | Claude2API | Claude 代理 | 8080 |
 | RSSHub | RSS 订阅源生成 | 1200 |
 
-## 日常使用
+# 日常使用
+
+平时常用的命令就这几条：
 
 ```bash
-# 从零初始化一台新 VPS（执行全部任务）
+# 从零初始化新 VPS，或全量同步配置与服务
 uv run ansible-playbook setup.yml
 
-# 只部署某个服务（跳到指定任务开始执行）
+# 只部署某个服务（从指定 task 开始往下跑）
 uv run ansible-playbook setup.yml --start-at-task="创建 RSSHub 部署目录"
 
-# 检查语法，不实际执行
+# 预检模式，只看变更不实际执行
 uv run ansible-playbook setup.yml --check
 
-# 测试连通性
+# 测试主机连通性
 uv run ansible all -m ping
 ```
 
-`--start-at-task` 在只改了某个服务的 Compose 文件时特别有用，不需要跑完整个 playbook。
+如果只是改了某个服务的 Compose 文件，加个 `--start-at-task` 跳过去跑会快不少，不用从头把整个 playbook 跑一遍。
 
-## 添加新服务
+# 一条命令走天下
 
-添加一个新服务只需要两步：
-
-1. 在项目根目录创建 `<service>.yml`（Docker Compose 文件）
-2. 在 `setup.yml` 里加三个 task（创建目录、复制文件、启动服务）
-
-模式是固定的，复制粘贴改个名字就行。
-
-## 一条命令走天下
-
-日常使用下来，最爽的一点是所有操作都收敛到了同一条命令：
+实际用下来，最省心的地方在于绝大多数操作最后都归到了同一条命令上：
 
 ```bash
 uv run ansible-playbook setup.yml
 ```
 
-不管是什么场景，都是跑这一条：
+不管是哪种场景，基本都是跑这一条：
 
-- **部署到新 VPS**：买了台新机器，配好 SSH 密钥，改一下 `inventory.yml` 里的 IP，跑一遍，从裸机到所有服务就绪
-- **加新服务**：写好 Docker Compose 文件，在 `setup.yml` 里加三个 task，跑一遍
-- **升级现有服务**：镜像用的是 `latest` tag，直接跑一遍，`pull: always` 会自动拉取最新镜像并重建有变更的容器，什么都不用改
+- **换新 VPS**：买好机器、传上 SSH 公钥，把 `inventory.yml` 里的 IP 改掉，跑一遍就能从裸机直接拉起所有服务
+- **加新服务**：写好 Compose 文件、在 `setup.yml` 里补上对应的 task，跑一遍就上线了
+- **更新现有服务**：镜像用的都是 `latest` tag，连配置文件都不用动，直接跑一遍，`pull: always` 就会自动拉下新镜像并重建有更新的容器
 
-这得益于 Ansible 的幂等性——已经完成的步骤会自动跳过，只执行有变更的部分。所以不用担心重复执行会出问题，也不需要记住「上次跑到哪了」。心智负担几乎为零。
+因为 Ansible 的模块大多具备幂等性，已经就绪的步骤会自动跳过，真正执行的只有发生变化的部分。平时既不用担心重复跑会搞乱环境，也不用记着“上次改到哪一步了”，随手跑一遍就行。
 
-## 总结
+# 总结
 
-这个项目的核心思路很简单：**把服务器配置当代码管理**。好处是：
+说到底，这套方案的核心思路就是**把服务器配置当代码来管**：所有配置改动都有 Git 记录可查，平时改完提交、跑一下 playbook 就生效；真碰上 VPS 挂了，换台新机器跑同一条命令就能把所有服务原样拉起来。
 
-- **可复现**：VPS 挂了一条命令就能在新机器上恢复所有服务
-- **可追溯**：所有配置变更都有 git 记录
-- **可维护**：改个配置提交推送，跑一下 playbook 就生效
-
-对于只有一两台 VPS 的个人用户来说，不需要 Kubernetes 那套复杂的东西，Ansible + Docker Compose 就足够了。
+对于手头只有一两台 VPS 的个人用户来说，完全没必要去折腾 Kubernetes 那套复杂的东西，Ansible 配上 Docker Compose 就足够好用了。
