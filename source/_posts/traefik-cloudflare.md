@@ -1,7 +1,7 @@
 ---
 title: 用 Traefik 固定对外出口：VPS 迁移只改一条 DNS
 date: 2026-02-18 00:00
-excerpt: 用 Traefik 反向代理替代端口直连，配合 Cloudflare Full Strict 模式，所有服务收敛到子域名访问，VPS 迁移时只需改一条 DNS 记录
+excerpt: 用 Traefik 反代替代 IP + 端口直连，配合 Cloudflare Full (Strict) 模式把所有服务挂到子域名下，以后换 VPS 只需改一条 DNS 记录
 tags:
   - Traefik
   - Docker
@@ -10,17 +10,15 @@ tags:
 mermaid: true
 ---
 
-# 用 Traefik 固定对外出口：VPS 迁移只改一条 DNS
+在[上一篇文章](/posts/ansible-vps/)里，我用 Ansible 把 VPS 的初始化和服务部署做成了一条命令。平时用着没什么问题，不过最近还是动手把网络入口改了一下：
 
-[上一篇文章](/posts/ansible-vps)里，我用 Ansible 实现了 VPS 的一键部署，从裸机到所有服务就绪只需要一条命令。目前用着没什么问题，但有两个想法促使我做了这次改造：
+一方面是想借机试试现代一点的反向代理。之前所有服务都是 `IP:端口` 直接暴露在外面的，虽然能用，但总觉得差点意思。
 
-一是想接触一下现代的反向代理。之前所有服务都是通过 `IP:端口` 直接暴露的，虽然能用，但总觉得少了点什么。
+另一方面还是为了换机器省事。之前 Cloudcone 的服务器一连挂了好几天，以后真要再碰上这种情况急着搬家，所有写死了 `IP:端口` 的地方（像 New-API 的客户端配置、RSSHub 的订阅地址、Open WebUI 的书签）全得挨个去改，漏改一个就断了。
 
-二是为了应对 VPS 迁移的场景。之前 Cloudcone 的服务器宕机过好几天，如果以后再出现类似的情况需要紧急迁移，所有通过 `IP:端口` 调用的地方——New-API 的调用方、RSSHub 的订阅源、Open WebUI 的书签——都得逐个更新，改漏一个就会断掉。
+解决思路很简单：**统一套一层域名**。所有服务都改走各自的子域名，让 VPS 的真实 IP 只留在 DNS 记录里。以后不管怎么换机器，去 Cloudflare 改一条 A 记录就行，各个客户端和订阅地址都不用跟着动。
 
-解决思路很简单：**加一层域名**。所有服务通过子域名访问，VPS 的 IP 只出现在 DNS 记录里。以后不管怎么迁移，只要去 Cloudflare 改一条 A 记录就行了，所有调用方不用动。
-
-## 整体架构
+# 整体架构
 
 ```mermaid
 graph TD
@@ -36,44 +34,40 @@ graph TD
     end
 ```
 
-Traefik 作为反向代理，监听 80/443 端口，根据请求的域名把流量转发到对应的容器。各个服务不再直接暴露端口到宿主机，而是通过 Docker 内部网络和 Traefik 通信。
+顺着图从上往下看：最前面由 Cloudflare 提供 CDN 和 DDoS 防护，回源开启 Full (Strict) 模式，保证全链路都是 HTTPS；VPS 上只留 Traefik 监听宿主机的 80 和 443 端口，按请求域名把流量分发给对应的容器。其他业务服务不再往宿主机映射端口，统一走 Docker 内部网络跟 Traefik 通信。
 
-Cloudflare 在前面提供 CDN 和 DDoS 防护，与 Traefik 之间使用 Full (Strict) 模式，保证全链路 HTTPS。
+# 为什么选 Traefik
 
-## 为什么选 Traefik
+在 Docker 环境里配反向代理，常见的无非是 Nginx、Caddy 和 Traefik。
 
-Docker 环境下的反向代理主要有三个选择：Nginx、Caddy、Traefik。
+Nginx 最传统，但每加一个服务都得手写一段 `server` 配置再手动 reload；Caddy 主打的自动 HTTPS 确实省心，不过我前面已经套了 Cloudflare 代理，源站直接装一张 Cloudflare Origin CA 证书就行，用不上自动签 Let's Encrypt 这个特性。
 
-Nginx 最传统，但每加一个服务都要手动写 `server` 块配置然后 reload。Caddy 自动 HTTPS 很方便，但我的场景是 Cloudflare 代理模式，证书由 Cloudflare Origin CA 签发，不需要自动申请 Let's Encrypt。
+相比之下，Traefik 最对胃口的一点是**能自动发现 Docker 容器**。路由规则直接写在各个服务自己的 Compose `labels` 里，容器一启动，路由就自动生效，既不用回头改 Traefik 自身的配置，也不用 reload。以后新加服务，往 Compose 文件里塞几行 label 就完事了。
 
-Traefik 最适合 Docker 环境的一点是：**它能自动发现容器**。只要在 Docker Compose 的 `labels` 里声明路由规则，Traefik 就会自动生效，不需要修改 Traefik 自身的配置，也不需要 reload。加一个新服务就是加几行 label 的事。
+# Cloudflare Full (Strict) 模式
 
-## Cloudflare Full (Strict) 模式
+Cloudflare 的 SSL/TLS 加密分四档：
 
-Cloudflare 的 SSL/TLS 有四种模式：
+- **Off**：全程明文 HTTP
+- **Flexible**：用户到 Cloudflare 走 HTTPS，但 Cloudflare 回源还是 HTTP
+- **Full**：全程 HTTPS，不过 Cloudflare 不校验源站证书（自签证书也能用）
+- **Full (Strict)**：全程 HTTPS，且 Cloudflare 会校验源站证书是否由可信 CA 签发
 
-- **Off**：全程 HTTP
-- **Flexible**：用户到 Cloudflare 是 HTTPS，Cloudflare 到源站是 HTTP
-- **Full**：全程 HTTPS，但 Cloudflare 不验证源站证书（自签证书也行）
-- **Full (Strict)**：全程 HTTPS，且 Cloudflare 会验证源站证书是否由可信 CA 签发
+Flexible 虽然最省事，但回源那一段依然是明文传输；既然要配，干脆直接上最稳妥的 Full (Strict)，前提是要给源站准备一张受信任的证书。
 
-Flexible 模式虽然最简单，但 Cloudflare 到源站这一段是明文传输。Full (Strict) 是最安全的选择，代价是源站需要安装一个受信任的证书。
+好在 Cloudflare 提供了专门给源站用的免费 Origin CA 证书。去控制台的 `SSL/TLS` → `Origin Server` 里点几下就能签出一张，有效期最长能选 15 年，配好一次基本就可以忘掉续期这回事了。
 
-好在 Cloudflare 提供了免费的 Origin CA 证书，专门给源站用。在 Cloudflare Dashboard 的 SSL/TLS → Origin Server 里一键生成，有效期最长 15 年，基本可以忘掉续期的事。
+把签出来的证书和私钥存好，后面直接挂载给 Traefik 用就行：
 
-生成后会得到两个文件：
-
-```
+```text
 certs/
 ├── origin.pem       # 证书
 └── origin-key.pem   # 私钥
 ```
 
-这两个文件需要部署到 VPS 上给 Traefik 使用。
+# Traefik 配置
 
-## Traefik 配置
-
-Traefik 的 Docker Compose 文件 `traefik.yml`：
+先看 Traefik 自己的 Compose 文件 `traefik.yml`：
 
 ```yaml
 services:
@@ -112,15 +106,15 @@ networks:
         name: traefik
 ```
 
-几个关键点：
+挑几处关键配置说一下：
 
-- `--providers.docker=true`：启用 Docker 自动发现，Traefik 会监听 Docker socket，自动感知容器的启停
-- `--providers.docker.exposedbydefault=false`：默认不暴露容器，只有显式加了 `traefik.enable=true` label 的容器才会被路由
-- `--entrypoints.web.http.redirections`：HTTP 自动跳转 HTTPS
-- `--providers.file.filename`：加载文件配置，用于配置 TLS 证书
-- Dashboard 通过 `traefik.example.com` 访问，加了 BasicAuth 保护
+- `--providers.docker=true`：开启 Docker 自动发现，通过挂载进去的 `docker.sock` 实时感知容器启停
+- `--providers.docker.exposedbydefault=false`：默认不暴露任何容器，只有显式加了 `traefik.enable=true` 的服务才会接进路由
+- `--entrypoints.web.http.redirections`：把 80 端口的 HTTP 请求自动跳到 HTTPS
+- `--providers.file.filename`：加载外部动态配置文件，这里主要用来指定 TLS 证书
+- `labels` 部分把 Traefik 自带的 Dashboard 挂到了 `traefik.example.com`，并套了一层 BasicAuth 鉴权
 
-TLS 证书通过一个动态配置文件 `traefik-dynamic.yml` 加载：
+上面引用的动态配置文件（本地叫 `traefik-dynamic.yml`，部署到机器上映射为 `/etc/traefik/dynamic.yml`）内容很短，就是把刚才签出来的 Origin CA 证书设成默认证书，后面所有走 HTTPS 的请求都会直接用它：
 
 ```yaml
 tls:
@@ -131,11 +125,9 @@ tls:
                 keyFile: /etc/traefik/certs/origin-key.pem
 ```
 
-这里把 Cloudflare Origin 证书设为默认证书，所有 HTTPS 请求都会使用它。
+# 服务改造
 
-## 服务改造
-
-改造前，每个服务直接映射端口到宿主机：
+拿 RSSHub 举例，以前每个服务都是直接把端口映射到宿主机：
 
 ```yaml
 services:
@@ -145,7 +137,7 @@ services:
       - '1200:1200'
 ```
 
-改造后，去掉 `ports`，换成 Traefik 的 `labels`，并加入 `traefik` 网络：
+接进 Traefik 之后，删掉 `ports`，换上路由相关的 `labels`，再把容器挂进 `traefik` 网络就行：
 
 ```yaml
 services:
@@ -167,24 +159,24 @@ networks:
     external: true
 ```
 
-每个 label 的含义：
+这几行 label 各自的作用：
 
 | Label | 作用 |
 |---|---|
-| `traefik.enable=true` | 让 Traefik 发现这个容器 |
-| `traefik.http.routers.rsshub.rule=Host(...)` | 按域名匹配路由 |
-| `traefik.http.routers.rsshub.entrypoints=websecure` | 只监听 HTTPS |
+| `traefik.enable=true` | 让 Traefik 接管这个容器 |
+| `traefik.http.routers.rsshub.rule=Host(...)` | 按域名匹配请求 |
+| `traefik.http.routers.rsshub.entrypoints=websecure` | 走 443（HTTPS）入口 |
 | `traefik.http.routers.rsshub.tls=true` | 启用 TLS |
-| `traefik.http.services.rsshub.loadbalancer.server.port=1200` | 容器内部端口 |
-| `traefik.docker.network=traefik` | 指定 Traefik 通过哪个网络访问容器 |
+| `traefik.http.services.rsshub.loadbalancer.server.port=1200` | 容器内部实际监听的端口 |
+| `traefik.docker.network=traefik` | 指定 Traefik 走哪个网络连过来 |
 
-网络部分需要注意：每个服务同时加入 `default` 和 `traefik` 两个网络。`default` 是 Compose 项目内部的网络（比如 RSSHub 需要和自己的 Redis 通信），`traefik` 是跨项目的共享网络，让 Traefik 能够访问到各个服务。`traefik` 网络声明为 `external: true`，表示它由 Traefik 的 Compose 文件创建，其他服务只是引用。
+网络配置上有个细节要注意：业务容器得同时加入 `default` 和 `traefik` 两个网络。`default` 留给当前 Compose 项目内部通信（比如 RSSHub 连它自己的 Redis），`traefik` 则是跨项目的共享网络，用来让 Traefik 转发流量。因为 `traefik` 网络已经在前面 Traefik 自己的 Compose 文件里建好了，其他服务引用时声明 `external: true` 就行。
 
-所有服务的改造方式完全一致，只需要替换路由名称、域名和端口号。
+其余服务的改法完全一样，照着换一下路由名、域名和容器端口就够了。
 
-## Ansible 部署
+# Ansible 部署
 
-在 `setup.yml` 里，Traefik 的部署比普通服务多了几步——除了复制 Compose 文件之外，还需要复制证书和动态配置：
+回到 Ansible 的 `setup.yml`，部署 Traefik 比普通服务多几步，除了传 Compose 文件，还得把证书和动态配置一并拷过去：
 
 ```yaml
 - name: 创建 Traefik 部署目录
@@ -230,27 +222,25 @@ networks:
     pull: always
 ```
 
-证书文件的权限设为 `0600`，目录设为 `0700`，确保只有 root 可以读取。
+证书目录和文件的权限分别收紧到了 `0700` 和 `0600`，只允许 root 读取。另外在 playbook 的执行顺序上，Traefik 必须排在其他业务服务前面：共享的 `traefik` 网络要靠它先建出来，后面的容器才挂得上去。
 
-Traefik 必须在其他服务之前部署，因为它会创建 `traefik` 这个 Docker 网络，后续的服务都依赖这个网络。
+# 改造前后对比
 
-## 迁移前后对比
-
-| | 迁移前 | 迁移后 |
+| | 改造前 | 改造后 |
 |---|---|---|
 | 访问方式 | `72.18.xx.xx:3000` | `api.example.com` |
-| 换 IP 影响 | 所有调用方都要改 | 只改 Cloudflare DNS 记录 |
-| HTTPS | 无（或需要各服务自己配证书） | Traefik 统一处理 |
-| 端口管理 | 每个服务占一个端口，需要记住端口号 | 统一走 443，按域名路由 |
-| 新增服务 | 选一个不冲突的端口 | 加几行 label |
+| 换 IP 影响 | 所有调用方都要挨个改 | 只改 Cloudflare 上的 DNS 记录 |
+| HTTPS | 无（或得每个服务单独配证书） | Traefik 统一处理 |
+| 端口管理 | 每个服务占一个端口，还得记端口号 | 统一走 443，按域名分流 |
+| 新增服务 | 先挑一个不冲突的宿主机端口 | Compose 里加几行 label |
 
-## 总结
+# 总结
 
-这次改造的核心目标就一个：**让 VPS 的 IP 地址不再出现在任何调用方的配置中**。
+折腾这一圈，核心目的其实就一个：**别再让 VPS 的 IP 地址出现在任何调用方的配置里**。
 
-通过 Traefik + Cloudflare 的组合，所有服务都收敛到子域名访问。以后不管是 VPS 到期换机器、IP 被墙、还是迁移到其他服务商，流程都是：
+现在所有服务都挂到了各自的子域名下，以后真碰上 VPS 到期、IP 被墙或者换服务商，整个搬家流程就只剩两步：
 
-1. 新机器跑一遍 `uv run ansible-playbook setup.yml`
-2. 去 Cloudflare 改一下 A 记录指向新 IP
+1. 在新机器上跑一遍 `uv run ansible-playbook setup.yml`
+2. 去 Cloudflare 把 A 记录切到新 IP
 
-两步搞定，所有服务恢复访问，调用方零感知。
+等 DNS 生效，流量自然就切过去了，用着这些服务的地方完全不用管。
